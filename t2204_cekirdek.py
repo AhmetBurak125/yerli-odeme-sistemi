@@ -1,4 +1,6 @@
 import hashlib
+import secrets
+import time
 import hmac
 import math
 import os
@@ -33,7 +35,8 @@ else:
     print("Uyarı: SUPABASE_URL / SUPABASE_KEY ayarlı değil, bulut kaydı kapalı.")
 
 DB_DOSYASI = "bakiye.db"
-SEMA_SURUMU = 2  # Tablo yapısı değişince artırılır
+SEMA_SURUMU = 3  # Tablo yapısı değişince artırılır
+EN_ESKI_KORUNAN_SURUM = 2  # Bu sürüm ve sonrası silinmeden güncellenir
 IZINLI_KATEGORILER = ("ulasim", "burs", "vergi")
 PBKDF2_TEKRAR = 600_000
 
@@ -122,7 +125,7 @@ def _eski_semayi_yedekle():
         baglanti.close()
     except sqlite3.DatabaseError:
         surum = -1
-    if surum < SEMA_SURUMU:
+    if surum < EN_ESKI_KORUNAN_SURUM:
         yedek = DB_DOSYASI + ".eski-" + datetime.now().strftime("%Y%m%d%H%M%S")
         os.replace(DB_DOSYASI, yedek)
         print("Eski veritabanı yedeklendi:", yedek)
@@ -146,6 +149,20 @@ def tablolari_hazirla():
         imlec.execute("""CREATE TABLE IF NOT EXISTS sistem_durumu (
             id INTEGER PRIMARY KEY CHECK (id = 1), kilitli INTEGER DEFAULT 0)""")
         imlec.execute("INSERT OR IGNORE INTO sistem_durumu (id, kilitli) VALUES (1, 0)")
+        # Sürüm 2 veritabanına telefon sütunu eklenir, kullanıcılar korunur
+        sutunlar = [s[1] for s in imlec.execute("PRAGMA table_info(kullanicilar)").fetchall()]
+        if "telefon" not in sutunlar:
+            imlec.execute("ALTER TABLE kullanicilar ADD COLUMN telefon TEXT")
+        # Tek kullanımlık SMS kodları: kodun kendisi değil, hash'i saklanır
+        imlec.execute("""CREATE TABLE IF NOT EXISTS sms_kodlari (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tc TEXT, telefon TEXT, amac TEXT, kod_hash TEXT,
+            olusturma REAL, son_kullanma REAL,
+            deneme INTEGER DEFAULT 0, kullanildi INTEGER DEFAULT 0)""")
+        # Güvenlik olayları (kod veya şifre yazılmaz)
+        imlec.execute("""CREATE TABLE IF NOT EXISTS guvenlik_kayitlari (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            zaman TEXT, olay TEXT, tc TEXT, detay TEXT)""")
         imlec.execute(f"PRAGMA user_version = {SEMA_SURUMU}")
         baglanti.commit()
     finally:
@@ -479,15 +496,23 @@ def kullanici_var_mi(tc):
     finally:
         baglanti.close()
 
-def kullanici_kaydet(tc, sifre, profil):
-    # Dönüş: "ok", "zayif_sifre" veya "kayitli"
+def kullanici_kaydet(tc, sifre, profil, telefon=None):
+    # Dönüş: "ok", "zayif_sifre", "kayitli", "telefon_gecersiz" veya "telefon_kayitli"
     if not sifre_kurali_kontrol(sifre):
         return "zayif_sifre"
     tc = str(tc)
+    normal_telefon = None
+    if telefon:
+        normal_telefon = telefon_normalize(telefon)
+        if normal_telefon is None:
+            return "telefon_gecersiz"
     baglanti = _baglan()
     imlec = baglanti.cursor()
     try:
         eski = imlec.execute("SELECT sifre FROM kullanicilar WHERE tc = ?", (tc,)).fetchone()
+        if normal_telefon and imlec.execute("SELECT 1 FROM kullanicilar WHERE telefon = ? AND tc != ?",
+                                            (normal_telefon, tc)).fetchone():
+            return "telefon_kayitli"
         degerler = (sifre_hashle(sifre), profil.get("ad_soyad", ""), profil.get("yas", 0),
                     1 if profil.get("ogrenci") else 0, profil.get("egitim", ""),
                     profil.get("maas", 0), profil.get("kira", 0))
@@ -496,12 +521,13 @@ def kullanici_kaydet(tc, sifre, profil):
                 return "kayitli"  # Aynı TC ile ikinci kayıt yapılamaz
             # Eski SHA-256 kaydı: yeni güvenli şifreyle güncellenir
             imlec.execute("""UPDATE kullanicilar SET sifre = ?, ad_soyad = ?, yas = ?, ogrenci = ?,
-                egitim = ?, maas = ?, kira = ? WHERE tc = ?""", degerler + (tc,))
+                egitim = ?, maas = ?, kira = ?, telefon = COALESCE(?, telefon) WHERE tc = ?""",
+                degerler + (normal_telefon, tc))
         else:
             # Düz INSERT: var olan kaydın üzerine yazmaz
             imlec.execute("""INSERT INTO kullanicilar
-                (tc, sifre, ad_soyad, yas, ogrenci, egitim, maas, kira)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""", (tc,) + degerler)
+                (tc, sifre, ad_soyad, yas, ogrenci, egitim, maas, kira, telefon)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", (tc,) + degerler + (normal_telefon,))
         baglanti.commit()
         return "ok"
     except sqlite3.IntegrityError:
@@ -516,8 +542,11 @@ def kullanici_giris(tc, sifre):
     finally:
         baglanti.close()
     if satir is None:
+        guvenlik_kaydet("sifre_giris_basarisiz")
         return False
-    return sifre_dogru_mu(sifre, satir[0])
+    dogru = sifre_dogru_mu(sifre, satir[0])
+    guvenlik_kaydet("sifre_giris_basarili" if dogru else "sifre_giris_basarisiz", tc)
+    return dogru
 
 def eski_sifre_kaydi_mi(tc):
     # Eski tuzsuz SHA-256 kaydı mı? Arayüz kullanıcıya yeniden kayıt önerir
@@ -527,3 +556,198 @@ def eski_sifre_kaydi_mi(tc):
     finally:
         baglanti.close()
     return satir is not None and (not satir[0] or "$" not in satir[0])
+
+# ---------- Telefon ----------
+
+def telefon_normalize(telefon):
+    # 05XXXXXXXXX veya +905XXXXXXXXX kabul edilir, 05XXXXXXXXX olarak saklanır
+    if not isinstance(telefon, str):
+        return None
+    t = telefon.strip().replace(" ", "").replace("-", "")
+    if t.startswith("+90"):
+        t = "0" + t[3:]
+    if len(t) == 11 and t.startswith("05") and t.isascii() and t.isdigit():
+        return t
+    return None
+
+def telefon_getir(tc):
+    baglanti = _baglan()
+    try:
+        satir = baglanti.execute("SELECT telefon FROM kullanicilar WHERE tc = ?", (str(tc),)).fetchone()
+        return satir[0] if satir and satir[0] else None
+    finally:
+        baglanti.close()
+
+def telefon_kaydet(tc, telefon):
+    # Telefonu olmayan eski kullanıcı giriş yaptıktan sonra numarasını ekler
+    normal = telefon_normalize(telefon)
+    if normal is None:
+        return "telefon_gecersiz"
+    baglanti = _baglan()
+    try:
+        if baglanti.execute("SELECT 1 FROM kullanicilar WHERE telefon = ? AND tc != ?", (normal, str(tc))).fetchone():
+            return "telefon_kayitli"
+        baglanti.execute("UPDATE kullanicilar SET telefon = ? WHERE tc = ?", (normal, str(tc)))
+        baglanti.execute("UPDATE sms_kodlari SET kullanildi = 1 WHERE tc = ?", (str(tc),))
+        baglanti.commit()
+    finally:
+        baglanti.close()
+    guvenlik_kaydet("telefon_kaydedildi", tc)
+    return "ok"
+
+# ---------- Güvenlik kayıtları ----------
+
+def guvenlik_kaydet(olay, tc="", detay=""):
+    baglanti = _baglan()
+    try:
+        baglanti.execute("INSERT INTO guvenlik_kayitlari (zaman, olay, tc, detay) VALUES (?, ?, ?, ?)",
+                         (datetime.now().strftime("%d.%m.%Y %H:%M:%S"), olay, str(tc), detay))
+        baglanti.commit()
+    finally:
+        baglanti.close()
+
+# ---------- Tek kullanımlık SMS kodları ----------
+
+KOD_SURESI = 5 * 60          # Kod 5 dakika geçerli
+KOD_DENEME_SINIRI = 3        # Bir kod için en fazla 3 yanlış deneme
+TEKRAR_BEKLEME = 60          # Yeni kod için 60 saniye bekleme
+SAATLIK_KOD_SINIRI = 5       # Bir telefona saatte en fazla 5 kod
+GENEL_KOD_MESAJI = "Bilgiler doğruysa kayıtlı telefonunuza 6 haneli bir kod gönderildi."
+
+def _kod_hashle(kod, tuz):
+    return hashlib.pbkdf2_hmac("sha256", kod.encode("utf-8"), tuz, 100_000).hex()
+
+def _kullanici_bul(kimlik):
+    # TC veya telefon ile kullanıcıyı bulur, (tc, telefon) döner
+    kimlik = str(kimlik).strip()
+    telefon = telefon_normalize(kimlik)
+    baglanti = _baglan()
+    try:
+        if telefon:
+            satir = baglanti.execute("SELECT tc, telefon FROM kullanicilar WHERE telefon = ?", (telefon,)).fetchone()
+        else:
+            satir = baglanti.execute("SELECT tc, telefon FROM kullanicilar WHERE tc = ?", (kimlik,)).fetchone()
+        return satir
+    finally:
+        baglanti.close()
+
+def sms_kodu_iste(kimlik, amac, telefon_kontrol=None):
+    """Kod üretir ve kayıtlı telefona gönderir.
+    amac: "giris" veya "sifre". Şifre sıfırlamada telefon_kontrol kayıtlı telefonla eşleşmeli.
+    Dönüş: (durum, mesaj). Durum "gonderildi", "bekle" veya "sinir".
+    Kullanıcı bulunamasa da aynı genel mesaj döner."""
+    import sms
+    simdi = time.time()
+    kullanici = _kullanici_bul(kimlik)
+    if kullanici is None or not kullanici[1]:
+        guvenlik_kaydet("kod_istenmedi", "", amac + ": kullanıcı veya telefon yok")
+        return "gonderildi", GENEL_KOD_MESAJI
+    tc, telefon = kullanici
+    if telefon_kontrol is not None and telefon_normalize(telefon_kontrol) != telefon:
+        guvenlik_kaydet("kod_istenmedi", tc, amac + ": telefon eşleşmedi")
+        return "gonderildi", GENEL_KOD_MESAJI
+
+    baglanti = _baglan()
+    try:
+        baglanti.execute("BEGIN IMMEDIATE")
+        son = baglanti.execute("SELECT MAX(olusturma) FROM sms_kodlari WHERE telefon = ?", (telefon,)).fetchone()[0]
+        if son and simdi - son < TEKRAR_BEKLEME:
+            kalan = int(TEKRAR_BEKLEME - (simdi - son)) + 1
+            return "bekle", f"Yeni kod için {kalan} saniye bekleyin."
+        saatlik = baglanti.execute("SELECT COUNT(*) FROM sms_kodlari WHERE telefon = ? AND olusturma > ?",
+                                   (telefon, simdi - 3600)).fetchone()[0]
+        if saatlik >= SAATLIK_KOD_SINIRI:
+            baglanti.rollback()  # Kayıt yazmadan önce kilit bırakılır
+            guvenlik_kaydet("kod_siniri", tc, amac)
+            return "sinir", "Bu telefon için saatlik kod sınırına ulaşıldı. Lütfen daha sonra deneyin."
+        # Aynı amaçlı eski kodlar geçersiz olur
+        baglanti.execute("UPDATE sms_kodlari SET kullanildi = 1 WHERE tc = ? AND amac = ? AND kullanildi = 0", (tc, amac))
+        kod = f"{secrets.randbelow(1_000_000):06d}"
+        tuz = secrets.token_bytes(16)
+        baglanti.execute("""INSERT INTO sms_kodlari (tc, telefon, amac, kod_hash, olusturma, son_kullanma)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (tc, telefon, amac, tuz.hex() + "$" + _kod_hashle(kod, tuz), simdi, simdi + KOD_SURESI))
+        baglanti.commit()
+    finally:
+        baglanti.close()
+
+    if amac == "giris":
+        metin = f"Yerli Ödeme Sistemi giriş kodunuz: {kod}. Kod 5 dakika geçerlidir."
+    else:
+        metin = f"Yerli Ödeme Sistemi şifre sıfırlama kodunuz: {kod}. Kod 5 dakika geçerlidir."
+    if sms.sms_gonder(telefon, metin):
+        guvenlik_kaydet("kod_gonderildi", tc, amac)
+    else:
+        guvenlik_kaydet("kod_gonderilemedi", tc, amac)
+    return "gonderildi", GENEL_KOD_MESAJI
+
+def sms_kodu_dogrula(kimlik, kod, amac):
+    # Dönüş: (tc veya None, mesaj)
+    kullanici = _kullanici_bul(kimlik)
+    hatali = (None, "Kod hatalı veya süresi dolmuş.")
+    if kullanici is None:
+        return hatali
+    tc = kullanici[0]
+    baglanti = _baglan()
+    try:
+        baglanti.execute("BEGIN IMMEDIATE")  # Aynı kod iki kez kullanılamasın
+        satir = baglanti.execute("""SELECT id, kod_hash, son_kullanma, deneme FROM sms_kodlari
+            WHERE tc = ? AND amac = ? AND kullanildi = 0 ORDER BY id DESC LIMIT 1""", (tc, amac)).fetchone()
+        if satir is None:
+            return hatali
+        kod_id, kayitli, son_kullanma, deneme = satir
+        if time.time() > son_kullanma or deneme >= KOD_DENEME_SINIRI:
+            baglanti.execute("UPDATE sms_kodlari SET kullanildi = 1 WHERE id = ?", (kod_id,))
+            baglanti.commit()
+            guvenlik_kaydet("kod_gecersiz", tc, amac + ": süresi dolmuş veya deneme sınırı")
+            return hatali
+        tuz_hex, ozet = kayitli.split("$", 1)
+        girilen = _kod_hashle(str(kod).strip(), bytes.fromhex(tuz_hex))
+        if not hmac.compare_digest(girilen, ozet):
+            deneme += 1
+            bitti = 1 if deneme >= KOD_DENEME_SINIRI else 0
+            baglanti.execute("UPDATE sms_kodlari SET deneme = ?, kullanildi = ? WHERE id = ?", (deneme, bitti, kod_id))
+            baglanti.commit()
+            guvenlik_kaydet("kod_yanlis", tc, amac)
+            if bitti:
+                return None, "Çok fazla yanlış deneme. Lütfen yeni kod isteyin."
+            return None, f"Kod hatalı. Kalan deneme hakkı: {KOD_DENEME_SINIRI - deneme}"
+        # Doğru kod tek kullanımlıktır
+        baglanti.execute("UPDATE sms_kodlari SET kullanildi = 1 WHERE id = ?", (kod_id,))
+        baglanti.commit()
+        guvenlik_kaydet("kod_dogru", tc, amac)
+        return tc, "Kod doğrulandı."
+    finally:
+        baglanti.close()
+
+def sifre_sifirla(tc, yeni_sifre, yeni_sifre2):
+    # Kod doğrulandıktan sonra yeni şifre kaydedilir
+    if yeni_sifre != yeni_sifre2:
+        return False, "Şifreler eşleşmiyor."
+    if not sifre_kurali_kontrol(yeni_sifre):
+        return False, SIFRE_KURALI_MESAJI
+    baglanti = _baglan()
+    try:
+        baglanti.execute("UPDATE kullanicilar SET sifre = ? WHERE tc = ?", (sifre_hashle(yeni_sifre), str(tc)))
+        # Kullanıcının tüm kodları geçersiz olur
+        baglanti.execute("UPDATE sms_kodlari SET kullanildi = 1 WHERE tc = ?", (str(tc),))
+        baglanti.commit()
+    finally:
+        baglanti.close()
+    guvenlik_kaydet("sifre_sifirlandi", tc)
+    return True, "Şifreniz değiştirildi. Yeni şifrenizle giriş yapabilirsiniz."
+
+def sms_ile_sifre_sifirla(tc, telefon, kod, yeni_sifre, yeni_sifre2):
+    # TC, kayıtlı telefon ve kod birlikte kontrol edilir
+    if yeni_sifre != yeni_sifre2:
+        return False, "Şifreler eşleşmiyor."
+    # Yeni şifre kurala uymuyorsa kod harcanmaz
+    if not sifre_kurali_kontrol(yeni_sifre):
+        return False, SIFRE_KURALI_MESAJI
+    normal = telefon_normalize(telefon)
+    if normal is None or telefon_getir(tc) != normal:
+        return False, "Bilgiler hatalı veya kodun süresi dolmuş."
+    dogrulanan, mesaj = sms_kodu_dogrula(tc, kod, "sifre")
+    if dogrulanan is None:
+        return False, "Bilgiler hatalı veya kodun süresi dolmuş."
+    return sifre_sifirla(dogrulanan, yeni_sifre, yeni_sifre2)
