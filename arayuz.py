@@ -2,6 +2,7 @@ import streamlit as st
 import sqlite3
 import random
 import t2204_cekirdek as cekirdek
+import sms
 
 st.set_page_config(page_title="Yerli Ödeme Sistemi", layout="centered")
 
@@ -61,21 +62,122 @@ if tema == "Karanlık":
         </style>
     """, unsafe_allow_html=True)
 
+TELEFON_MESAJI = "Geçerli bir cep telefonu girin: 05XXXXXXXXX veya +905XXXXXXXXX."
+
+def sms_ekranini_temizle():
+    for anahtar in ("sms_bekleyen", "sifre_bekleyen", "simule_sms", "sms_bildirim"):
+        st.session_state.pop(anahtar, None)
+
+def kod_gonder_arayuz(kimlik, amac, telefon=None):
+    sms.simule_mesaji_al()  # Önceki bir mesaj kalmasın
+    durum, mesaj = cekirdek.sms_kodu_iste(kimlik, amac, telefon)
+    # Kullanıcı var olsun ya da olmasın aynı mesaj gösterilir
+    st.session_state.sms_bildirim = cekirdek.GENEL_KOD_MESAJI
+    st.session_state.simule_sms = sms.simule_mesaji_al()
+
+def sms_kod_ekrani(amac):
+    # SMS ile giriş ve şifremi unuttum için ortak ekran
+    if amac == "giris":
+        bekleyen_ad = "sms_bekleyen"
+        st.subheader("SMS ile giriş")
+    else:
+        bekleyen_ad = "sifre_bekleyen"
+        st.subheader("Şifremi unuttum")
+
+    bekleyen = st.session_state.get(bekleyen_ad)
+    if not bekleyen:
+        if amac == "giris":
+            kimlik = st.text_input("T.C. Kimlik No veya telefon", max_chars=16, key="sms_kimlik").strip()
+            telefon = None
+        else:
+            kimlik = st.text_input("T.C. Kimlik No", max_chars=11, key="sifre_tc").strip()
+            telefon = st.text_input("Kayıtlı cep telefonu", max_chars=16, key="sifre_telefon").strip()
+        if st.button("Kod gönder", key=amac + "_kod_gonder"):
+            if amac == "giris" and not ((len(kimlik) == 11 and kimlik.isascii() and kimlik.isdigit()) or cekirdek.telefon_normalize(kimlik)):
+                st.error("11 haneli TC kimlik numarası veya cep telefonu girin.")
+            elif amac == "sifre" and not (len(kimlik) == 11 and kimlik.isascii() and kimlik.isdigit()):
+                st.error("TC 11 haneli bir sayı olmalı.")
+            elif amac == "sifre" and cekirdek.telefon_normalize(telefon) is None:
+                st.error(TELEFON_MESAJI)
+            else:
+                kod_gonder_arayuz(kimlik, amac, telefon)
+                st.session_state[bekleyen_ad] = {"kimlik": kimlik, "telefon": telefon}
+                st.rerun()
+        return
+
+    st.info(st.session_state.get("sms_bildirim", cekirdek.GENEL_KOD_MESAJI))
+    if sms.aktif_saglayici() == "simulasyon":
+        with st.container(border=True):
+            st.write("**Simüle SMS kutusu**")
+            st.caption("Demo modu: gerçek SMS gönderilmez.")
+            gelen = st.session_state.get("simule_sms")
+            if gelen:
+                st.write(f"{gelen['zaman']} | {sms.telefon_gizle(gelen['telefon'])}")
+                st.write(gelen["mesaj"])
+            else:
+                st.write("Yeni mesaj yok.")
+
+    kod = st.text_input("6 haneli kod", max_chars=6, key=amac + "_kod")
+    if amac == "giris":
+        if st.button("Kod ile giriş yap", key="sms_giris_btn"):
+            dogrulanan, mesaj = cekirdek.sms_kodu_dogrula(bekleyen["kimlik"], kod, "giris")
+            if dogrulanan:
+                sms_ekranini_temizle()
+                st.session_state.tc = dogrulanan
+                st.session_state.giris_yapildi = True
+                st.rerun()
+            else:
+                st.error("Kod hatalı veya süresi dolmuş. Çok fazla yanlış denemede kod iptal edilir.")
+    else:
+        yeni = st.text_input("Yeni şifre", type="password", key="yeni_sifre")
+        yeni2 = st.text_input("Yeni şifre tekrar", type="password", key="yeni_sifre2")
+        st.caption(cekirdek.SIFRE_KURALI_MESAJI)
+        if st.button("Şifreyi değiştir", key="sifre_degistir_btn"):
+            basarili, mesaj = cekirdek.sms_ile_sifre_sifirla(
+                bekleyen["kimlik"], bekleyen["telefon"], kod, yeni, yeni2)
+            if basarili:
+                sms_ekranini_temizle()
+                st.session_state.sifre_degisti = mesaj
+                st.rerun()
+            else:
+                st.error(mesaj)
+
+    if st.button("Kodu tekrar gönder", key=amac + "_tekrar"):
+        durum, mesaj = cekirdek.sms_kodu_iste(bekleyen["kimlik"], amac, bekleyen["telefon"])
+        yeni_mesaj = sms.simule_mesaji_al()
+        if yeni_mesaj:
+            st.session_state.simule_sms = yeni_mesaj
+            st.rerun()
+        st.info("Yeni kod gönderilemediyse 60 saniye sonra tekrar deneyin. Bir numaraya saatte en fazla 5 kod gönderilir.")
+    if st.button("Geri dön", key=amac + "_geri"):
+        sms_ekranini_temizle()
+        st.rerun()
+
 if st.session_state.get("giris_yapildi"):
     if st.sidebar.button("Çıkış Yap"):
         st.session_state.giris_yapildi = False
         st.session_state.tc = ""
+        sms_ekranini_temizle()
         st.rerun()
 
 if not st.session_state.giris_yapildi:
     st.title("e-Devlet ile Giriş")
     st.write("Yerli Ödeme Sistemi")
-    secim = st.radio("İşlem", ["Giriş Yap", "Kayıt Ol"])
+    secim = st.radio("İşlem", ["Giriş Yap", "Kayıt Ol", "SMS ile giriş", "Şifremi unuttum"])
+    if st.session_state.get("sifre_degisti"):
+        st.success(st.session_state.pop("sifre_degisti"))
+    if secim == "SMS ile giriş":
+        sms_kod_ekrani("giris")
+        st.stop()
+    if secim == "Şifremi unuttum":
+        sms_kod_ekrani("sifre")
+        st.stop()
     tc = st.text_input("T.C. Kimlik No", max_chars=11)
     sifre = st.text_input("Şifre", type="password")
     tc_gecerli = len(tc) == 11 and tc.isdigit()
     if secim == "Kayıt Ol":
         sifre2 = st.text_input("Şifre Tekrar", type="password")
+        telefon = st.text_input("Cep telefonu", max_chars=16, placeholder="05XXXXXXXXX")
         st.caption(cekirdek.SIFRE_KURALI_MESAJI)
         if st.button("Kayıt Ol ve Giriş Yap"):
             if not tc_gecerli:
@@ -84,22 +186,30 @@ if not st.session_state.giris_yapildi:
                 st.error("Şifreler eşleşmiyor.")
             elif not cekirdek.sifre_kurali_kontrol(sifre):
                 st.error(cekirdek.SIFRE_KURALI_MESAJI)
+            elif cekirdek.telefon_normalize(telefon) is None:
+                st.error(TELEFON_MESAJI)
             else:
                 # Kayıt veritabanına yazılır, şifre tuzlu PBKDF2 ile saklanır
-                sonuc = cekirdek.kullanici_kaydet(tc, sifre, profil_uret(tc))
+                sonuc = cekirdek.kullanici_kaydet(tc, sifre, profil_uret(tc), telefon)
                 if sonuc == "ok":
+                    sms_ekranini_temizle()
                     st.session_state.tc = tc
                     st.session_state.giris_yapildi = True
                     st.rerun()
                 elif sonuc == "kayitli":
                     st.error("Bu TC ile zaten kayıt var. Giriş Yap sekmesini kullanın.")
+                elif sonuc == "telefon_kayitli":
+                    st.error("Bu telefon numarası başka bir hesapta kayıtlı.")
+                elif sonuc == "telefon_gecersiz":
+                    st.error(TELEFON_MESAJI)
                 else:
-                    st.error("Şifre kurallara uymuyor.")
+                    st.error(cekirdek.SIFRE_KURALI_MESAJI)
     else:
         if st.button("Giriş Yap"):
             if cekirdek.eski_sifre_kaydi_mi(tc):
                 st.error("Bu hesap eski şifre yöntemiyle kaydedilmiş. Lütfen Kayıt Ol sekmesinden aynı TC ile yeniden kayıt olun.")
             elif cekirdek.kullanici_giris(tc, sifre):
+                sms_ekranini_temizle()
                 st.session_state.tc = tc
                 st.session_state.giris_yapildi = True
                 st.rerun()
@@ -116,6 +226,23 @@ profil = profil_uret(tc)
 # Başlangıç bakiyesi ve maaş/burs yalnızca ilk girişte, kullanıcı başına bir kez eklenir
 if cekirdek.kullaniciyi_baslat(tc, profil):
     st.info("e-Devlet verileri bakiyelere yansıtıldı.")
+
+# Eski kullanıcı telefonu yoksa girişten sonra ekleyebilir
+kayitli_telefon = cekirdek.telefon_getir(tc)
+if not kayitli_telefon:
+    with st.container(border=True):
+        st.warning("Hesabınızda kayıtlı cep telefonu yok. SMS ile giriş ve şifremi unuttum için telefon ekleyin.")
+        ek_telefon = st.text_input("Cep telefonu", max_chars=16, placeholder="05XXXXXXXXX", key="ek_telefon")
+        if st.button("Telefonu kaydet", key="telefon_kaydet_btn"):
+            sonuc = cekirdek.telefon_kaydet(tc, ek_telefon)
+            if sonuc == "ok":
+                st.rerun()
+            elif sonuc == "telefon_kayitli":
+                st.error("Bu telefon numarası başka bir hesapta kayıtlı.")
+            else:
+                st.error(TELEFON_MESAJI)
+else:
+    st.sidebar.write(f"Kayıtlı telefon: {sms.telefon_gizle(kayitli_telefon)}")
 
 with st.expander("e-Devlet’ten Gelen Vatandaş Profili", expanded=True):
     col1, col2 = st.columns(2)
