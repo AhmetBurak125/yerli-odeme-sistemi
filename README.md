@@ -57,7 +57,7 @@ Kayıt sırasında cep telefonu istenir (05XXXXXXXXX veya +905XXXXXXXXX). Önced
 - Kodlar veritabanında yalnızca tuzlu PBKDF2 hash olarak saklanır. 5 dakika geçerlidir, tek kullanımlıktır ve 3 yanlış denemede iptal olur. Yeni kod için 60 saniye beklenir; bir numaraya saatte en fazla 5 kod gönderilir.
 - Sistem kilidi para işlemlerini durdurmaya devam eder, giriş yapılabilir.
 
-Varsayılan mod **simülasyon**dur: gerçek SMS gönderilmez, mesaj ekrandaki "Simüle SMS kutusu" bölümünde görünür. Bu mod yalnızca demo içindir. Gerçek kullanımda bir SMS sağlayıcısı bağlanmalıdır.
+Varsayılan mod **simülasyon**dur: gerçek SMS gönderilmez, mesaj kenar çubuğundaki **📱 Telefon** sayfasında ve terminalde görünür; giriş ve şifre sıfırlama ekranlarında kod gösterilmez. Telefon sayfasına mesajın gönderildiği numarayı yazın. Simüle mesajlar yalnızca sms_kutusu tablosunda tutulur ve 24 saat sonra silinir; gerçek sağlayıcı modunda bu tabloya yazılmaz. Telefon sayfasında herkes bir numara yazarak o numaranın mesajlarını görebilir. Bu mod yalnızca demo içindir. Gerçek kullanımda bir SMS sağlayıcısı bağlanmalıdır.
 
 Gerçek SMS için ortam değişkenlerine veya Streamlit secrets dosyasına aşağıdakilerden biri eklenir:
 
@@ -98,3 +98,4 @@ Telefon sütunu, önceki sürümün veritabanına mevcut veriler korunarak eklen
 - `arayuz.py` : Streamlit kullanıcı arayüzü
 - `api.py` : FastAPI endpoint'leri
 - `sms.py` : Simüle SMS ve gerçek SMS sağlayıcı bağlantıları
+- `pages/1_📱_Telefon.py` : Simüle telefon mesaj kutusu

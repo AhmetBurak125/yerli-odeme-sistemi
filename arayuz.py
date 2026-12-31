@@ -1,6 +1,7 @@
 import streamlit as st
 import sqlite3
 import random
+import os
 import t2204_cekirdek as cekirdek
 import sms
 
@@ -64,16 +65,25 @@ if tema == "Karanlık":
 
 TELEFON_MESAJI = "Geçerli bir cep telefonu girin: 05XXXXXXXXX veya +905XXXXXXXXX."
 
+TELEFON_SAYFASI = "pages/1_📱_Telefon.py"
+
 def sms_ekranini_temizle():
-    for anahtar in ("sms_bekleyen", "sifre_bekleyen", "simule_sms", "sms_bildirim"):
+    for anahtar in ("sms_bekleyen", "sifre_bekleyen", "sms_bildirim"):
         st.session_state.pop(anahtar, None)
 
 def kod_gonder_arayuz(kimlik, amac, telefon=None):
-    sms.simule_mesaji_al()  # Önceki bir mesaj kalmasın
-    durum, mesaj = cekirdek.sms_kodu_iste(kimlik, amac, telefon)
-    # Kullanıcı var olsun ya da olmasın aynı mesaj gösterilir
-    st.session_state.sms_bildirim = cekirdek.GENEL_KOD_MESAJI
-    st.session_state.simule_sms = sms.simule_mesaji_al()
+    cekirdek.sms_kodu_iste(kimlik, amac, telefon)
+    # Kullanıcının girdiği telefon veya kayıtlı telefon maskelenerek gösterilir
+    numara = cekirdek.telefon_normalize(telefon if telefon is not None else kimlik)
+    if numara is None:
+        numara = cekirdek.telefon_getir(kimlik)
+    if numara is None:
+        mesaj = cekirdek.GENEL_KOD_MESAJI
+    elif sms.aktif_saglayici() == "simulasyon":
+        mesaj = f"Kod {sms.telefon_gizle(numara)} numarasına gönderildi. 📱 Telefon sayfasından kontrol edin."
+    else:
+        mesaj = f"Kod {sms.telefon_gizle(numara)} numarasına gönderildi. 📱 Telefonunuzu kontrol edin."
+    st.session_state.sms_bildirim = mesaj
 
 def sms_kod_ekrani(amac):
     # SMS ile giriş ve şifremi unuttum için ortak ekran
@@ -105,17 +115,14 @@ def sms_kod_ekrani(amac):
                 st.rerun()
         return
 
+    # Kod bu ekranda gösterilmez, ayrı Telefon sayfasından okunur
     st.info(st.session_state.get("sms_bildirim", cekirdek.GENEL_KOD_MESAJI))
+    klasor = os.path.dirname(os.path.abspath(__file__))
     if sms.aktif_saglayici() == "simulasyon":
-        with st.container(border=True):
-            st.write("**Simüle SMS kutusu**")
-            st.caption("Demo modu: gerçek SMS gönderilmez.")
-            gelen = st.session_state.get("simule_sms")
-            if gelen:
-                st.write(f"{gelen['zaman']} | {sms.telefon_gizle(gelen['telefon'])}")
-                st.write(gelen["mesaj"])
-            else:
-                st.write("Yeni mesaj yok.")
+        if hasattr(st, "page_link") and os.path.exists(os.path.join(klasor, TELEFON_SAYFASI)):
+            st.page_link(TELEFON_SAYFASI, label="Telefon: mesajları görüntüle", icon="📱")
+        else:
+            st.caption("Sol menüden Telefon sayfasını açın.")
 
     kod = st.text_input("6 haneli kod", max_chars=6, key=amac + "_kod")
     if amac == "giris":
@@ -143,11 +150,7 @@ def sms_kod_ekrani(amac):
                 st.error(mesaj)
 
     if st.button("Kodu tekrar gönder", key=amac + "_tekrar"):
-        durum, mesaj = cekirdek.sms_kodu_iste(bekleyen["kimlik"], amac, bekleyen["telefon"])
-        yeni_mesaj = sms.simule_mesaji_al()
-        if yeni_mesaj:
-            st.session_state.simule_sms = yeni_mesaj
-            st.rerun()
+        cekirdek.sms_kodu_iste(bekleyen["kimlik"], amac, bekleyen["telefon"])
         st.info("Yeni kod gönderilemediyse 60 saniye sonra tekrar deneyin. Bir numaraya saatte en fazla 5 kod gönderilir.")
     if st.button("Geri dön", key=amac + "_geri"):
         sms_ekranini_temizle()
