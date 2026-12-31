@@ -1,0 +1,18 @@
+# Gizli bilgiler
+.env
+.streamlit/secrets.toml
+
+# İmza anahtarları (özel anahtar asla paylaşılmaz)
+imza_anahtari.pem
+imza_acik_anahtar.pem
+*.pem
+
+# Yerel veritabanı ve yedekleri
+bakiye.db
+bakiye.db.eski-*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
