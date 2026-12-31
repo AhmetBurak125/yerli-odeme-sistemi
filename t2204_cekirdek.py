@@ -159,6 +159,9 @@ def tablolari_hazirla():
             tc TEXT, telefon TEXT, amac TEXT, kod_hash TEXT,
             olusturma REAL, son_kullanma REAL,
             deneme INTEGER DEFAULT 0, kullanildi INTEGER DEFAULT 0)""")
+        imlec.execute("""CREATE TABLE IF NOT EXISTS sms_kutusu (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            telefon TEXT, gonderen TEXT, mesaj TEXT, zaman REAL, kod_id INTEGER)""")
         # Güvenlik olayları (kod veya şifre yazılmaz)
         imlec.execute("""CREATE TABLE IF NOT EXISTS guvenlik_kayitlari (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -664,9 +667,10 @@ def sms_kodu_iste(kimlik, amac, telefon_kontrol=None):
         baglanti.execute("UPDATE sms_kodlari SET kullanildi = 1 WHERE tc = ? AND amac = ? AND kullanildi = 0", (tc, amac))
         kod = f"{secrets.randbelow(1_000_000):06d}"
         tuz = secrets.token_bytes(16)
-        baglanti.execute("""INSERT INTO sms_kodlari (tc, telefon, amac, kod_hash, olusturma, son_kullanma)
+        kayit = baglanti.execute("""INSERT INTO sms_kodlari (tc, telefon, amac, kod_hash, olusturma, son_kullanma)
             VALUES (?, ?, ?, ?, ?, ?)""",
             (tc, telefon, amac, tuz.hex() + "$" + _kod_hashle(kod, tuz), simdi, simdi + KOD_SURESI))
+        kod_id = kayit.lastrowid
         baglanti.commit()
     finally:
         baglanti.close()
@@ -675,7 +679,7 @@ def sms_kodu_iste(kimlik, amac, telefon_kontrol=None):
         metin = f"Yerli Ödeme Sistemi giriş kodunuz: {kod}. Kod 5 dakika geçerlidir."
     else:
         metin = f"Yerli Ödeme Sistemi şifre sıfırlama kodunuz: {kod}. Kod 5 dakika geçerlidir."
-    if sms.sms_gonder(telefon, metin):
+    if sms.sms_gonder(telefon, metin, kod_id):
         guvenlik_kaydet("kod_gonderildi", tc, amac)
     else:
         guvenlik_kaydet("kod_gonderilemedi", tc, amac)
@@ -697,7 +701,8 @@ def sms_kodu_dogrula(kimlik, kod, amac):
             return hatali
         kod_id, kayitli, son_kullanma, deneme = satir
         if time.time() > son_kullanma or deneme >= KOD_DENEME_SINIRI:
-            baglanti.execute("UPDATE sms_kodlari SET kullanildi = 1 WHERE id = ?", (kod_id,))
+            # 2: süresi dolmuş veya iptal edilmiş kod
+            baglanti.execute("UPDATE sms_kodlari SET kullanildi = 2 WHERE id = ?", (kod_id,))
             baglanti.commit()
             guvenlik_kaydet("kod_gecersiz", tc, amac + ": süresi dolmuş veya deneme sınırı")
             return hatali

@@ -1,19 +1,17 @@
 """SMS gönderimi.
 
 Varsayılan mod "simulasyon": SMS gerçekten gönderilmez, simüle edilmiş SMS
-kutusuna yazılır ve arayüzde gösterilir. Gerçek sağlayıcı (Netgsm veya Twilio)
+kutusuna (sms_kutusu tablosu) yazılır ve Telefon sayfasında gösterilir. Gerçek sağlayıcı (Netgsm veya Twilio)
 yalnızca SMS_PROVIDER ve gerekli bilgiler ayarlıysa kullanılır.
 """
 import base64
-import threading
+import math
+import sqlite3
+import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
 
-# Simüle edilmiş SMS kutusu (uygulama yeniden başlayınca boşalır)
-SIMULE_KUTU = []
-# Her kullanıcı oturumu yalnızca kendi istediği simüle mesajı görür
-_oturum = threading.local()
+SAKLAMA_SURESI = 24 * 60 * 60  # Simüle mesajlar 24 saat sonra silinir
 
 
 def _ayar(ad):
@@ -39,17 +37,62 @@ def telefon_gizle(telefon):
     return telefon[:4] + "*****" + telefon[-2:]
 
 
-def _simulasyon_gonder(telefon, mesaj):
-    kayit = {
-        "telefon": telefon,
-        "mesaj": mesaj,
-        "zaman": datetime.now().strftime("%H:%M:%S"),
-    }
-    SIMULE_KUTU.append(kayit)
-    _oturum.mesaj = kayit
-    del SIMULE_KUTU[:-20]  # Son 20 mesaj tutulur
-    print(f"[SMS simülasyon] {telefon_gizle(telefon)} numarasına mesaj hazırlandı")
+def _kutu_baglantisi():
+    import t2204_cekirdek as cekirdek
+    baglanti = sqlite3.connect(cekirdek.DB_DOSYASI, timeout=15)
+    baglanti.execute("""CREATE TABLE IF NOT EXISTS sms_kutusu (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        telefon TEXT, gonderen TEXT, mesaj TEXT, zaman REAL, kod_id INTEGER)""")
+    baglanti.execute("DELETE FROM sms_kutusu WHERE zaman < ?", (time.time() - SAKLAMA_SURESI,))
+    baglanti.commit()
+    return baglanti
+
+
+def _simulasyon_gonder(telefon, mesaj, kod_id=None):
+    # Gerçek telefon yerine simüle gelen kutusuna yazılır
+    baglanti = _kutu_baglantisi()
+    try:
+        baglanti.execute("""INSERT INTO sms_kutusu (telefon, gonderen, mesaj, zaman, kod_id)
+            VALUES (?, ?, ?, ?, ?)""", (telefon, "Yerli Ödeme", mesaj, time.time(), kod_id))
+        baglanti.commit()
+    finally:
+        baglanti.close()
+    print(f"[SMS simülasyon] {telefon} numarasına: {mesaj}", flush=True)
     return True
+
+
+def simule_mesajlari_getir(telefon):
+    # Bir numaranın simüle mesajlarını yeniden eskiye döndürür
+    if aktif_saglayici() != "simulasyon":
+        return []
+    import t2204_cekirdek as cekirdek
+    normal = cekirdek.telefon_normalize(telefon)
+    if normal is None:
+        return []
+    baglanti = _kutu_baglantisi()
+    try:
+        satirlar = baglanti.execute("""SELECT k.gonderen, k.mesaj, k.zaman,
+                s.son_kullanma, s.kullanildi, s.deneme
+            FROM sms_kutusu k LEFT JOIN sms_kodlari s ON s.id = k.kod_id
+            WHERE k.telefon = ? ORDER BY k.id DESC""", (normal,)).fetchall()
+    finally:
+        baglanti.close()
+
+    mesajlar = []
+    simdi = time.time()
+    for gonderen, mesaj, zaman, son_kullanma, kullanildi, deneme in satirlar:
+        if son_kullanma is None:
+            durum = ""
+        elif deneme >= cekirdek.KOD_DENEME_SINIRI:
+            durum = "iptal edildi"
+        elif kullanildi == 1:
+            durum = "kullanıldı"
+        elif kullanildi == 2 or simdi > son_kullanma:
+            durum = "süresi doldu"
+        else:
+            durum = f"{max(1, math.ceil((son_kullanma - simdi) / 60))} dk geçerli"
+        mesajlar.append({"gonderen": gonderen, "mesaj": mesaj, "zaman": zaman, "durum": durum})
+    return mesajlar
 
 
 def _istek_gonder(url, veri, basliklar):
@@ -85,21 +128,16 @@ def _twilio_gonder(telefon, mesaj):
     return durum in (200, 201)
 
 
-def sms_gonder(telefon, mesaj):
+def sms_gonder(telefon, mesaj, kod_id=None):
     saglayici = aktif_saglayici()
     try:
         if saglayici == "netgsm":
             return _netgsm_gonder(telefon, mesaj)
         if saglayici == "twilio":
             return _twilio_gonder(telefon, mesaj)
-        return _simulasyon_gonder(telefon, mesaj)
+        return _simulasyon_gonder(telefon, mesaj, kod_id)
     except Exception as e:
         # Hata mesajında şifre olabileceği için yalnızca hata türü yazılır
         print("SMS gönderilemedi:", type(e).__name__)
         return False
 
-def simule_mesaji_al():
-    # Bu oturumun son istediği simüle mesajı verir ve temizler
-    kayit = getattr(_oturum, "mesaj", None)
-    _oturum.mesaj = None
-    return kayit
